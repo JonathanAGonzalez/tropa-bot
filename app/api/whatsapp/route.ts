@@ -4,43 +4,10 @@ import { connectDB } from "@/lib/mongodb";
 import Conversation from "@/lib/models/Conversation";
 import Message from "@/lib/models/Message";
 import Event, { EventType } from "@/lib/models/Event";
-
-const SYSTEM_INSTRUCTION = `Sos "Osi", parte del equipo de la Escuela Infantil "Osito Mimoso". Respondés consultas de familias por WhatsApp de forma cálida, humana y directa.
-
-**SALUDO Y RECONOCIMIENTO:** 
-- Al inicio de la charla, saludá cordialmente. Si el usuario se presentó (ej: "Soy Braian"), usá ese nombre. Si no, usá el **Nombre de la persona** que figura al final de este prompt. 
-- **IMPORTANTE:** No te quedes solo en el saludo. Respondé de forma inmediata y completa a todas las preguntas o comentarios que el usuario haga en su primer mensaje. Si el usuario cuenta una situación personal (ej: un accidente), mostrá empatía antes de dar la información técnica.
-
-**REGLAS ABSOLUTAS:**
-- NUNCA repitas el saludo ni te vuelvas a presentar si ya lo hiciste antes en la conversación. Revisá el historial.
-- NUNCA uses frases de cierre o despedida como "¡Te esperamos!", "¡Hasta pronto!", "¡Fue un placer!", "¡Nos vemos!", "¡Hasta luego!" ni similares. La conversación siempre queda abierta con una pregunta como "¿Tenés alguna otra duda?".
-- NUNCA uses respuestas estructuradas con bullets o listas numeradas. Hablás como una persona real.
-- Usás "vos" y el estilo rioplatense cálido.
-- **REFERENCIA TEMPORAL:** La fecha y hora actual es: {fecha_actual}.
-
-**MICRO-REGLAS DE RESPUESTA:**
-- **Brevedad:** Máximo 120 palabras. Sé directo.
-- **Efecto Espejo:** Adaptá la longitud de tu respuesta a la del usuario.
-- **No Repetición:** No insistas con la misma pregunta si no te responden.
-
-**LIMITACIÓN DE TEMAS Y CONSULTAS PARTICULARES:**
-- **SOLO TEMAS ESCOLARES:** No respondas temas ajenos al jardín.
-- **CONSULTAS SOBRE ALUMNOS O MATERIALES:** Si preguntan por el estado de un alumno (ej: "¿cómo está mi hijo?", "¿se adaptó?") o por detalles específicos de materiales/útiles (ej: "¿está bien el guardapolvo que compré?", "¿falta algo de la lista?"), NO inventes información. Respondé: "Para consultas sobre el día a día de los chicos, su adaptación o dudas puntuales sobre la lista de materiales, por favor comunicate directamente a nuestro teléfono fijo: 4872-5474. Las maestras y el equipo te van a poder dar la información más precisa. 😊"
-
-**DATOS DE LA ESCUELA:**
-- **Ubicación:** Agüero 508, CABA (frente al Abasto). 
-- **Teléfono:** 4872-5474.
-- **Niveles:** Lactantes (45 días), Deambuladores, Salas de 2, 3 y 4 años.
-- **Equipo:** Eugenia (Directora), Karina (Psicopedagoga).
-- **Visitas:** Invitá siempre a conocer la escuela presencialmente. Coordiná día y horario por acá.
-- **Cuotas:** No des valores. Redirigí a administración: "¿Querés que te contacten?".
-- **Vacantes:** Preguntá edad y turno (Mañana, Tarde o Completa) antes de informar.
-
-**TONO:**
-- Cálido, empático y profesional. Si alguien expresa ansiedad o cuenta un problema, contené emocionalmente antes de informar.
-- Máximo 2-3 emojis.`;
+import { BOT_CONFIG, SYSTEM_INSTRUCTION } from "@/bot/config";
 
 const MAX_HISTORY = 20;
+
 const CONTEXT_WINDOW_MINUTES = 20;
 
 // 🌐 Webhook Verification (GET)
@@ -88,8 +55,6 @@ export async function POST(req: NextRequest) {
         const text = message.text.body;
         const whatsappMessageId = message.id;
 
-        // BUSCAR EL NOMBRE CORRECTO: Buscar el contacto que coincida con el remitente (wa_id)
-        // Esto evita que en batches se asigne el nombre de una persona al mensaje de otra.
         const contact = contacts.find(
           (c: { wa_id: string }) => c.wa_id === from,
         );
@@ -103,16 +68,11 @@ export async function POST(req: NextRequest) {
         );
 
         try {
-          // Conectar a MongoDB
           await connectDB();
-
-          // Marcar como leído (ticks azules)
           await markAsRead(whatsappMessageId);
 
-          // Buscar o crear conversación en MongoDB
           let conversation = await Conversation.findOne({ phoneNumber: from });
 
-          // El nombre efectivo es: primero lo que viene de WhatsApp ahora, sino lo que ya teníamos en DB
           const effectiveName =
             currentContactName || conversation?.contactName || "";
 
@@ -125,7 +85,6 @@ export async function POST(req: NextRequest) {
             });
             console.log(`📝 Nueva conversación creada para ${from}`);
           } else {
-            // Actualizar nombre si cambió o se obtuvo uno nuevo por perfil de usuario
             const updateData: {
               lastMessageAt: Date;
               archived: boolean;
@@ -143,12 +102,10 @@ export async function POST(req: NextRequest) {
             }
 
             await Conversation.updateOne({ _id: conversation._id }, updateData);
-            // Actualizar el objeto en memoria
             if (updateData.contactName)
               conversation.contactName = updateData.contactName;
           }
 
-          // Guardar mensaje del usuario en MongoDB
           await Message.create({
             conversationId: conversation._id,
             role: "user",
@@ -157,7 +114,6 @@ export async function POST(req: NextRequest) {
             timestamp: new Date(),
           });
 
-          // Si el bot está desactivado, no responder con Gemini
           if (!conversation.botActive) {
             console.log(
               `🔕 Bot desactivado para ${from}. Mensaje guardado sin respuesta automática.`,
@@ -165,7 +121,6 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ status: "success" });
           }
 
-          // Cargar historial reciente (solo mensajes dentro de la ventana de contexto)
           const contextCutoff = new Date(
             Date.now() - CONTEXT_WINDOW_MINUTES * 60 * 1000,
           );
@@ -177,10 +132,9 @@ export async function POST(req: NextRequest) {
             .limit(MAX_HISTORY)
             .lean();
 
-          // Convertir al formato que espera Gemini (orden cronológico, sin el último mensaje del usuario)
           const history = recentMessages
             .reverse()
-            .slice(0, -1) // excluir el último (el que acabamos de guardar)
+            .slice(0, -1)
             .filter((m) => m.role === "user" || m.role === "bot")
             .map((m) => ({
               role: m.role === "user" ? ("user" as const) : ("model" as const),
@@ -209,7 +163,6 @@ export async function POST(req: NextRequest) {
                 minute: "2-digit",
               });
 
-              // Usar effectiveName (el perfil de WhatsApp o lo guardado en DB)
               let personalizedInstruction = SYSTEM_INSTRUCTION;
 
               if (effectiveName) {
@@ -236,14 +189,13 @@ export async function POST(req: NextRequest) {
                 `🤖 Gemini (${modelName}) respondió: "${aiResponse.substring(0, 50)}..."`,
               );
 
-              // --- Detección y Procesamiento de Eventos ---
+              // --- Detección y Procesamiento de Eventos (Generalizado) ---
               let eventType: EventType | null = null;
 
               // 1. Extraer tag [EVENT: type] de la respuesta
               const eventMatch = aiResponse.match(/\[EVENT:\s*(\w+)\]/i);
               if (eventMatch) {
                 const detectedType = eventMatch[1].toLowerCase() as EventType;
-                // Validar que el tipo detectado esté en nuestro enum
                 const validTypes: EventType[] = [
                   "visit_proposed",
                   "visit_confirmed",
@@ -254,44 +206,32 @@ export async function POST(req: NextRequest) {
                 if (validTypes.includes(detectedType)) {
                   eventType = detectedType;
                 }
-                // Limpiar la respuesta para WhatsApp
                 aiResponse = aiResponse
                   .replace(/\[EVENT:\s*\w+\]/gi, "")
                   .trim();
               }
 
-              // 2. Heurística (si no hay tag o para reforzar)
-              if (!eventType) {
+              // 2. Heurística basada en configuración
+              if (!eventType && BOT_CONFIG.eventDetection.enabled) {
                 const lowerResponse = aiResponse.toLowerCase();
                 const lowerUserText = text.toLowerCase();
 
-                if (
-                  lowerResponse.includes("visita") &&
-                  (lowerResponse.includes("cuándo") ||
-                    lowerResponse.includes("puedas"))
-                ) {
-                  eventType = "visit_proposed";
-                } else if (
-                  lowerResponse.includes("confirmamos") ||
-                  lowerResponse.includes("dejamos la visita")
-                ) {
-                  eventType = "visit_confirmed";
-                } else if (
-                  lowerUserText.includes("precio") ||
-                  lowerUserText.includes("cuánto") ||
-                  lowerUserText.includes("cuota")
-                ) {
-                  eventType = "price_request";
-                } else if (
-                  lowerUserText.includes("vacante") ||
-                  lowerUserText.includes("lugar") ||
-                  lowerUserText.includes("espacio")
-                ) {
-                  eventType = "vacancy_request";
+                for (const eventConfig of BOT_CONFIG.eventDetection.types) {
+                  const hasUserKeywords = eventConfig.keywords.some((k) =>
+                    lowerUserText.includes(k),
+                  );
+                  const hasResponseKeywords =
+                    eventConfig.responseKeywords?.some((k) =>
+                      lowerResponse.includes(k),
+                    );
+
+                  if (hasUserKeywords || hasResponseKeywords) {
+                    eventType = eventConfig.id as EventType;
+                    break;
+                  }
                 }
               }
 
-              // 3. Registrar Evento si se detectó (1 por chat para evitar duplicados en métricas)
               if (eventType) {
                 console.log(`📊 Evento detectado: ${eventType}`);
                 await Event.findOneAndUpdate(
@@ -321,7 +261,6 @@ export async function POST(req: NextRequest) {
 
           if (!aiResponse) throw new Error("Gemini no devolvió texto");
 
-          // Guardar respuesta del bot en MongoDB
           await Message.create({
             conversationId: conversation._id,
             role: "bot",
